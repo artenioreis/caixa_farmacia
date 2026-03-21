@@ -1112,6 +1112,24 @@ def cupom_venda(venda_id):
     return render_template('cupom.html', venda=venda)
 
 
+@app.route('/venda/cupom_orcamento/<int:orcamento_id>')
+@login_required
+def cupom_orcamento(orcamento_id):
+    """
+    Exibe o cupom de orçamento para impressão.
+    """
+    orcamento = db.session.get(Venda, orcamento_id)
+    if not orcamento:
+        flash('Orçamento não encontrado.', 'danger')
+        return redirect(url_for('dashboard'))
+    
+    if orcamento.status != 'orcamento':
+        flash('Este registro não é um orçamento.', 'warning')
+        return redirect(url_for('vendas'))
+    
+    return render_template('orcamento.html', orcamento=orcamento)
+
+
 # =============================================================================
 #           INÍCIO DA NOVA ROTA (EXPORTAR EXCEL)
 # =============================================================================
@@ -1459,6 +1477,94 @@ def finalizar_venda():
     except Exception as e:
         db.session.rollback() # Desfaz qualquer mudança no banco em caso de erro
         return jsonify({'error': str(e)}), 400
+
+# =============================================================================
+#           INÍCIO DA NOVA ROTA (ORÇAMENTO)
+# =============================================================================
+@app.route('/vendas/orcamento', methods=['POST'])
+@login_required
+def gerar_orcamento():
+    """
+    API para gerar um orçamento.
+    Recebe os dados do carrinho via JSON do JavaScript.
+    Não deduz estoque e não exige pagamento.
+    """
+    # Verifica se o caixa está aberto (opcional para orçamento, mas vamos manter a consistência)
+    caixa_aberto, movimento_atual = get_caixa_aberto()
+    if not caixa_aberto:
+        return jsonify({'error': 'Caixa está fechado!'}), 403
+
+    data = request.get_json()
+    
+    if not data or 'itens' not in data or not data['itens']:
+        return jsonify({'error': 'Carrinho vazio'}), 400
+
+    try:
+        valor_total_orcamento = 0
+        itens_orcamento_db = []
+        
+        # Gera o número do orçamento
+        numero_orcamento = f"ORC-{int(datetime.now().timestamp())}"
+        
+        # Cria a "Venda" como Orçamento
+        novo_orcamento = Venda(
+            numero_venda=numero_orcamento,
+            valor_total=0,
+            valor_pago=0,
+            valor_dinheiro=0,
+            valor_cartao=0,
+            valor_pix=0,
+            troco=0,
+            forma_pagamento='orcamento',
+            status='orcamento',
+            usuario_id=current_user.id
+        )
+        
+        # Loop nos itens para calcular total (sem deduzir estoque)
+        for item_json in data['itens']:
+            produto = db.session.get(Produto, item_json['id'])
+            quantidade = int(item_json['quantidade'])
+            
+            if not produto:
+                raise Exception(f'Produto ID {item_json["id"]} não encontrado.')
+                
+            # Apenas avisa se não tem estoque, mas permite o orçamento
+            if produto.estoque_atual < quantidade:
+                # Opcional: poderíamos retornar um aviso, mas para orçamento tudo bem
+                pass
+
+            # Calcula subtotal
+            preco_unitario = produto.preco_venda
+            subtotal = preco_unitario * quantidade
+            valor_total_orcamento += subtotal
+            
+            # Cria o ItemVenda
+            novo_item = ItemVenda(
+                produto_id=produto.id,
+                quantidade=quantidade,
+                preco_unitario=preco_unitario,
+                subtotal=subtotal
+            )
+            itens_orcamento_db.append(novo_item)
+
+        novo_orcamento.valor_total = valor_total_orcamento
+        novo_orcamento.itens = itens_orcamento_db
+        
+        db.session.add(novo_orcamento)
+        db.session.commit()
+        
+        return jsonify({
+            'success': 'Orçamento gerado com sucesso!',
+            'orcamento_id': novo_orcamento.id,
+            'numero_orcamento': novo_orcamento.numero_venda
+        })
+
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'error': str(e)}), 400
+# =============================================================================
+#           FIM DA NOVA ROTA (ORÇAMENTO)
+# =============================================================================
 
 # =============================================================================
 #           INÍCIO DA NOVA ROTA (CUPOM FECHAMENTO)
