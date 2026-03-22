@@ -2,7 +2,7 @@ from flask import Flask, render_template, request, redirect, url_for, flash, jso
 from flask_login import LoginManager, login_user, logout_user, login_required, current_user
 from database import db
 from sqlalchemy import func, or_ # <-- IMPORTAÇÃO ADICIONADA
-from models import Usuario, Produto, Venda, ItemVenda, MovimentoCaixa
+from models import Usuario, Produto, Venda, ItemVenda, MovimentoCaixa, Configuracao, MovimentoEstoque
 # Importações de data/hora atualizadas (agora usando APENAS HORA LOCAL)
 from datetime import datetime, timedelta, date, time
 import os
@@ -152,6 +152,19 @@ def logout():
 # MIDDLEWARES E FUNÇÕES AUXILIARES
 # =============================================================================
 
+def get_config(chave, default=''):
+    conf = Configuracao.query.filter_by(chave=chave).first()
+    return conf.valor if conf else default
+
+def set_config(chave, valor):
+    conf = Configuracao.query.filter_by(chave=chave).first()
+    if conf:
+        conf.valor = str(valor)
+    else:
+        conf = Configuracao(chave=chave, valor=str(valor))
+        db.session.add(conf)
+    db.session.commit()
+
 @app.context_processor
 def inject_context():
     """
@@ -167,10 +180,12 @@ def inject_context():
     #           CORREÇÃO DE FUSO (VISUAL)
     # ===========================================================
     # Voltando para datetime.now() para usar a HORA LOCAL
+    orcamento_ativo = get_config('orcamento_ativo', 'True') == 'True'
     return dict(
         caixa_aberto=caixa_aberto,
         movimento_atual=movimento_atual,
-        now=datetime.now() # <-- CORRIGIDO
+        now=datetime.now(), # <-- CORRIGIDO
+        orcamento_ativo=orcamento_ativo
     )
     # ===========================================================
 
@@ -303,6 +318,25 @@ def dashboard():
 # =============================================================================
 #           FIM DA ROTA MODIFICADA (DASHBOARD)
 # =============================================================================
+
+# =============================================================================
+# ROTAS DE CONFIGURAÇÕES GERAIS
+# =============================================================================
+
+@app.route('/config/toggle_orcamento')
+@login_required
+def toggle_orcamento():
+    if not current_user.is_admin():
+        flash('Acesso não autorizado!', 'danger')
+        return redirect(url_for('vendas'))
+        
+    atual = get_config('orcamento_ativo', 'True') == 'True'
+    novo_valor = 'False' if atual else 'True'
+    set_config('orcamento_ativo', novo_valor)
+    
+    status_texto = "Ativado" if novo_valor == 'True' else "Desativado"
+    flash(f'Módulo de Orçamento {status_texto} com sucesso!', 'success')
+    return redirect(url_for('dashboard'))
 
 # =============================================================================
 # ROTAS DO MÓDULO DE CAIXA
@@ -512,6 +546,18 @@ def produtos_novo():
         db.session.add(novo_produto)
         db.session.commit()
         
+        # Registra entrada inicial se estoque > 0
+        if novo_produto.estoque_atual > 0:
+            movimento = MovimentoEstoque(
+                produto_id=novo_produto.id,
+                quantidade=novo_produto.estoque_atual,
+                tipo_movimento='entrada',
+                usuario_id=current_user.id,
+                observacao='Cadastro inicial'
+            )
+            db.session.add(movimento)
+            db.session.commit()
+            
         flash('Produto criado com sucesso!', 'success')
         return redirect(url_for('produtos'))
 
@@ -535,6 +581,9 @@ def produtos_editar(id):
     if request.method == 'POST':
         # Pega os dados do formulário
         codigo_barras_novo = request.form.get('codigo_barras')
+        
+        # Salva estoque antigo antes de modificar
+        estoque_antigo = produto.estoque_atual
         
         # Verifica se o código de barras foi alterado e se o novo já existe
         if codigo_barras_novo != produto.codigo_barras and Produto.query.filter_by(codigo_barras=codigo_barras_novo).first():
@@ -564,6 +613,22 @@ def produtos_editar(id):
         # -----------------------------------
 
         db.session.commit()
+        
+        # Verifica se houve alteração no estoque
+        novo_estoque = int(request.form.get('estoque_atual', 0))
+        if novo_estoque != estoque_antigo:
+            diferenca = novo_estoque - estoque_antigo
+            tipo = 'entrada' if diferenca > 0 else 'saida'
+            movimento = MovimentoEstoque(
+                produto_id=produto.id,
+                quantidade=abs(diferenca),
+                tipo_movimento=tipo,
+                usuario_id=current_user.id,
+                observacao='Ajuste manual de estoque'
+            )
+            db.session.add(movimento)
+            db.session.commit()
+
         flash('Produto atualizado com sucesso!', 'success')
         return redirect(url_for('produtos'))
 
@@ -664,6 +729,17 @@ def produtos_importar():
                         ativo=True
                     )
                     db.session.add(novo_produto)
+                    db.session.flush() # Necessário para gerar o ID antes do commit
+                    if novo_produto.estoque_atual > 0:
+                        mov = MovimentoEstoque(
+                            produto_id=novo_produto.id,
+                            quantidade=novo_produto.estoque_atual,
+                            tipo_movimento='entrada',
+                            usuario_id=current_user.id,
+                            observacao='Importação por lote'
+                        )
+                        db.session.add(mov)
+
                     sucessos += 1
                 
                 # Se o loop terminar sem erros, commita tudo
@@ -959,31 +1035,27 @@ def relatorios():
                                       .limit(10)\
                                       .all()
 
-    # --- 3. Consulta de Itens Vendidos (Detalhe) ---
-    query_itens = db.session.query(
-        ItemVenda
-    ).join(Venda, Venda.id == ItemVenda.venda_id)\
-     .join(Produto, Produto.id == ItemVenda.produto_id)\
-     .filter(
+    # --- 3. Consulta de Vendas (Detalhe Geral - Cupons) ---
+    query_vendas = db.session.query(Venda).filter(
         Venda.status == 'finalizada',
         Venda.data_venda.between(data_inicio, data_fim)
-     )
+    )
     
     # Aplica filtro de caixa
     if caixa_selecionado > 0:
-        query_itens = query_itens.filter(Venda.usuario_id == caixa_selecionado)
+        query_vendas = query_vendas.filter(Venda.usuario_id == caixa_selecionado)
         
     # Aplica filtro de forma de pagamento
     if forma_pgto_selecionada == 'dinheiro':
-        query_itens = query_itens.filter(Venda.valor_dinheiro > 0)
+        query_vendas = query_vendas.filter(Venda.valor_dinheiro > 0)
     elif forma_pgto_selecionada == 'cartao':
-        query_itens = query_itens.filter(Venda.valor_cartao > 0)
+        query_vendas = query_vendas.filter(Venda.valor_cartao > 0)
     elif forma_pgto_selecionada == 'pix':
-        query_itens = query_itens.filter(Venda.valor_pix > 0)
+        query_vendas = query_vendas.filter(Venda.valor_pix > 0)
     elif forma_pgto_selecionada == 'multiplo':
-        query_itens = query_itens.filter(Venda.forma_pagamento == 'multiplo')
+        query_vendas = query_vendas.filter(Venda.forma_pagamento == 'multiplo')
 
-    itens_vendidos_detalhe = query_itens.order_by(Venda.data_venda.desc()).all()
+    vendas_detalhe = query_vendas.order_by(Venda.data_venda.desc()).all()
 
 
     return render_template('relatorios.html',
@@ -993,7 +1065,7 @@ def relatorios():
                          num_vendas=num_vendas,
                          ticket_medio=ticket_medio,
                          produtos_vendidos=produtos_vendidos,
-                         itens_vendidos_detalhe=itens_vendidos_detalhe,
+                         vendas_detalhe=vendas_detalhe,
                          caixas=caixas, # Envia a lista de caixas para o filtro
                          caixa_selecionado=caixa_selecionado, # Envia o ID do caixa selecionado
                          nome_filtro=nome_filtro, # Envia o nome do filtro
@@ -1028,6 +1100,17 @@ def cancelar_venda(id):
             produto = db.session.get(Produto, item.produto_id)
             if produto:
                 produto.estoque_atual += item.quantidade
+                
+                # Registra devolução
+                movimento = MovimentoEstoque(
+                    produto_id=produto.id,
+                    quantidade=item.quantidade,
+                    tipo_movimento='devolucao',
+                    usuario_id=current_user.id,
+                    referencia_id=venda.id,
+                    observacao=f'Cancelamento da Venda {venda.numero_venda}'
+                )
+                db.session.add(movimento)
                 
         # Atualizar status da venda
         venda.status = 'cancelada'
@@ -1176,43 +1259,35 @@ def exportar_relatorio():
     # ===========================================================
 
 
-    # --- 2. EXECUTA A MESMA CONSULTA DE ITENS VENDIDOS ---
-    query_itens = db.session.query(
-        ItemVenda
-    ).join(Venda, Venda.id == ItemVenda.venda_id)\
-     .join(Produto, Produto.id == ItemVenda.produto_id)\
-     .filter(
+    # --- 2. EXECUTA A MESMA CONSULTA DE VENDAS ---
+    query_vendas = db.session.query(Venda).filter(
         Venda.status == 'finalizada',
         Venda.data_venda.between(data_inicio, data_fim)
-     )
+    )
     
     if caixa_selecionado > 0:
-        query_itens = query_itens.filter(Venda.usuario_id == caixa_selecionado)
+        query_vendas = query_vendas.filter(Venda.usuario_id == caixa_selecionado)
     if forma_pgto_selecionada == 'dinheiro':
-        query_itens = query_itens.filter(Venda.valor_dinheiro > 0)
+        query_vendas = query_vendas.filter(Venda.valor_dinheiro > 0)
     elif forma_pgto_selecionada == 'cartao':
-        query_itens = query_itens.filter(Venda.valor_cartao > 0)
+        query_vendas = query_vendas.filter(Venda.valor_cartao > 0)
     elif forma_pgto_selecionada == 'pix':
-        query_itens = query_itens.filter(Venda.valor_pix > 0)
+        query_vendas = query_vendas.filter(Venda.valor_pix > 0)
     elif forma_pgto_selecionada == 'multiplo':
-        query_itens = query_itens.filter(Venda.forma_pagamento == 'multiplo')
+        query_vendas = query_vendas.filter(Venda.forma_pagamento == 'multiplo')
 
-    itens_vendidos_detalhe = query_itens.order_by(Venda.data_venda.desc()).all()
+    vendas_detalhe = query_vendas.order_by(Venda.data_venda.desc()).all()
 
     # --- 3. PREPARA OS DADOS PARA O PANDAS ---
     dados_para_planilha = []
-    for item in itens_vendidos_detalhe:
+    for venda in vendas_detalhe:
         dados_para_planilha.append({
-            'ID Venda': item.venda.id,
-            'Data Venda': item.venda.data_venda.strftime('%Y-%m-%d %H:%M:%S'), # Agora está em hora local
-            'Operador': item.venda.operador.nome,
-            'Forma Pgto': item.venda.forma_pagamento.title(),
-            'ID Produto': item.produto.id,
-            'Cód. Barras': item.produto.codigo_barras,
-            'Produto': item.produto.nome,
-            'Quantidade': item.quantidade,
-            'Preço Unit. (R$)': item.preco_unitario,
-            'Subtotal (R$)': item.subtotal
+            'Nº Cupom': venda.numero_venda,
+            'Data Venda': venda.data_venda.strftime('%Y-%m-%d %H:%M:%S'),
+            'Qtd.': sum(item.quantidade for item in venda.itens),
+            'Subtotal (R$)': venda.valor_total,
+            'Forma Pgto': venda.forma_pagamento.title(),
+            'Operador': venda.operador.nome
         })
 
     if not dados_para_planilha:
@@ -1364,6 +1439,77 @@ def api_buscar_produtos_por_nome():
 #           FIM DA NOVA ROTA
 # =============================================================================
 
+# =============================================================================
+#           INÍCIO DA NOVA ROTA (LISTAR/CARREGAR ORÇAMENTOS)
+# =============================================================================
+def limpar_orcamentos_vencidos():
+    """Cancela orçamentos mais antigos que 7 dias"""
+    limite = datetime.now() - timedelta(days=7)
+    vencidos = Venda.query.filter(
+        Venda.status == 'orcamento',
+        Venda.data_venda < limite
+    ).all()
+    
+    for orc in vencidos:
+        orc.status = 'cancelada'
+    
+    if vencidos:
+        db.session.commit()
+
+@app.route('/api/orcamentos_pendentes')
+@login_required
+def api_orcamentos_pendentes():
+    # Verifica se o caixa está aberto
+    caixa_aberto, _ = get_caixa_aberto()
+    if not caixa_aberto:
+        return jsonify({'error': 'Caixa está fechado!'}), 403
+        
+    limpar_orcamentos_vencidos()
+    
+    pendentes = Venda.query.filter_by(status='orcamento').order_by(Venda.data_venda.desc()).limit(50).all()
+    
+    resultados = []
+    for p in pendentes:
+        resultados.append({
+            'id': p.id,
+            'numero': p.numero_venda,
+            'data': p.data_venda.strftime('%d/%m/%Y %H:%M'),
+            'operador': p.operador.nome,
+            'total': p.valor_total
+        })
+        
+    return jsonify(resultados)
+
+@app.route('/api/orcamento/<int:id>')
+@login_required
+def api_carregar_orcamento(id):
+    caixa_aberto, _ = get_caixa_aberto()
+    if not caixa_aberto:
+        return jsonify({'error': 'Caixa está fechado!'}), 403
+        
+    orcamento = db.session.get(Venda, id)
+    if not orcamento or orcamento.status != 'orcamento':
+        return jsonify({'error': 'Orçamento não encontrado ou inativo.'}), 404
+        
+    itens_json = []
+    for item in orcamento.itens:
+        itens_json.append({
+            'id': item.produto.id,
+            'nome': item.produto.nome,
+            'preco_venda': item.preco_unitario,
+            'quantidade': item.quantidade,
+            'subtotal': item.subtotal
+        })
+        
+    return jsonify({
+        'id': orcamento.id,
+        'numero': orcamento.numero_venda,
+        'itens': itens_json
+    })
+# =============================================================================
+#           FIM DA NOVA ROTA (LISTAR/CARREGAR ORÇAMENTOS)
+# =============================================================================
+
 @app.route('/vendas/finalizar', methods=['POST'])
 @login_required
 def finalizar_venda():
@@ -1464,8 +1610,28 @@ def finalizar_venda():
         # Adiciona os itens à venda (o backref cuida do venda_id)
         nova_venda.itens = itens_venda_db
         
+        # Verifica se veio de um orçamento existente para conversão
+        orcamento_origem_id = data.get('orcamento_origem_id')
+        if orcamento_origem_id:
+            orc_origem = db.session.get(Venda, orcamento_origem_id)
+            if orc_origem and orc_origem.status == 'orcamento':
+                orc_origem.status = 'aprovado'
+        
         # Salva tudo no banco
         db.session.add(nova_venda)
+        db.session.commit()
+        
+        # Registra saída no estoque para cada item
+        for item in itens_venda_db:
+            movimento = MovimentoEstoque(
+                produto_id=item.produto_id,
+                quantidade=item.quantidade,
+                tipo_movimento='saida',
+                usuario_id=current_user.id,
+                referencia_id=nova_venda.id,
+                observacao=f'Venda {nova_venda.numero_venda}'
+            )
+            db.session.add(movimento)
         db.session.commit()
         
         return jsonify({
@@ -1723,6 +1889,64 @@ def init_db():
             print("Admin: admin@loja.com / admin123")
             print("Caixa: caixa@loja.com / caixa123")
             print("=" * 50)
+# =============================================================================
+# EXTRATO DE ESTOQUE (MOVIMENTAÇÕES)
+# =============================================================================
+@app.route('/relatorios/extrato')
+@login_required
+def extrato_estoque():
+    """Rota para o extrato detalhado de entrada e saída de produtos"""
+    if not current_user.is_admin():
+        flash('Acesso não autorizado!', 'danger')
+        return redirect(url_for('vendas'))
+
+    # Filtros
+    data_inicio_str = request.args.get('inicio')
+    data_fim_str = request.args.get('fim')
+    produto_id_str = request.args.get('produto_id', '0')
+    tipo_movimento_str = request.args.get('tipo', 'todos')
+
+    produto_selecionado = 0
+    try:
+        produto_selecionado = int(produto_id_str)
+    except ValueError:
+        produto_selecionado = 0
+
+    hoje_local = date.today()
+    if not data_inicio_str:
+        data_inicio_str = (hoje_local - timedelta(days=6)).strftime('%Y-%m-%d')
+    if not data_fim_str:
+        data_fim_str = hoje_local.strftime('%Y-%m-%d')
+
+    try:
+        data_inicio = datetime.strptime(data_inicio_str, '%Y-%m-%d').replace(hour=0, minute=0, second=0)
+        data_fim = datetime.strptime(data_fim_str, '%Y-%m-%d').replace(hour=23, minute=59, second=59)
+    except ValueError:
+        data_fim = datetime.now().replace(hour=23, minute=59, second=59)
+        data_inicio = (data_fim - timedelta(days=6)).replace(hour=0, minute=0, second=0)
+        data_inicio_str = data_inicio.strftime('%Y-%m-%d')
+        data_fim_str = data_fim.strftime('%Y-%m-%d')
+
+    query = MovimentoEstoque.query.filter(
+        MovimentoEstoque.data_movimento.between(data_inicio, data_fim)
+    )
+
+    if produto_selecionado > 0:
+        query = query.filter(MovimentoEstoque.produto_id == produto_selecionado)
+        
+    if tipo_movimento_str != 'todos':
+        query = query.filter(MovimentoEstoque.tipo_movimento == tipo_movimento_str)
+
+    movimentos = query.order_by(MovimentoEstoque.data_movimento.desc()).all()
+    produtos = Produto.query.order_by(Produto.nome).all()
+
+    return render_template('extrato_estoque.html',
+                           movimentos=movimentos,
+                           data_inicio=data_inicio_str,
+                           data_fim=data_fim_str,
+                           produtos=produtos,
+                           produto_selecionado=produto_selecionado,
+                           tipo_selecionado=tipo_movimento_str)
 
 if __name__ == '__main__':
     # Garante que o init_db() rode dentro do contexto da app

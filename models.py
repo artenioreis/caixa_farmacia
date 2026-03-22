@@ -107,6 +107,13 @@ class ItemVenda(db.Model):
     preco_unitario = db.Column(db.Float, nullable=False)
     subtotal = db.Column(db.Float, nullable=False)
 
+class Configuracao(db.Model):
+    __tablename__ = 'configuracoes'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    chave = db.Column(db.String(50), unique=True, nullable=False)
+    valor = db.Column(db.String(200), nullable=False)
+
 class MovimentoCaixa(db.Model):
     # ... (código do MovimentoCaixa existente - sem alteração) ...
     __tablename__ = 'movimento_caixa'
@@ -127,3 +134,22 @@ class MovimentoCaixa(db.Model):
     
     # Relacionamento com usuário
     usuario = db.relationship('Usuario', backref='movimentos_caixa')
+
+class MovimentoEstoque(db.Model):
+    """
+    Tabela para registrar histórico de entrada, saída, devolução e ajuste de estoque.
+    """
+    __tablename__ = 'movimento_estoque'
+
+    id = db.Column(db.Integer, primary_key=True)
+    produto_id = db.Column(db.Integer, db.ForeignKey('produtos.id'), nullable=False)
+    quantidade = db.Column(db.Integer, nullable=False)
+    tipo_movimento = db.Column(db.String(20), nullable=False) # 'entrada', 'saida', 'devolucao', 'ajuste'
+    data_movimento = db.Column(db.DateTime, default=datetime.now)
+    usuario_id = db.Column(db.Integer, db.ForeignKey('usuarios.id'), nullable=False)
+    referencia_id = db.Column(db.Integer, nullable=True) # Ex: venda_id se for de venda
+    observacao = db.Column(db.String(255), nullable=True)
+
+    # Relacionamentos
+    produto = db.relationship('Produto', backref='movimentos_estoque')
+    usuario = db.relationship('Usuario', backref='movimentos_estoque')
